@@ -1,0 +1,377 @@
+========================================================================
+                ENERGY GRID TIME-SERIES ANALYSIS REPORT                 
+Generated on: 2026-07-15 11:31:32
+========================================================================
+
+--- Query 1: 1. Identify Peak Demand Windows by Region and Season ---
+SQL Source:
+WITH regional_hourly_avg AS (
+    SELECT
+        region,
+        CASE 
+            WHEN EXTRACT(MONTH FROM timestamp) IN (12, 1, 2) THEN 'Winter'
+            WHEN EXTRACT(MONTH FROM timestamp) IN (3, 4, 5) THEN 'Spring'
+            WHEN EXTRACT(MONTH FROM timestamp) IN (6, 7, 8) THEN 'Summer'
+            ELSE 'Fall'
+        END AS season,
+        EXTRACT(HOUR FROM timestamp) AS hour_of_day,
+        AVG(consumption_mw) AS avg_consumption_mw,
+        MAX(consumption_mw) AS max_consumption_mw
+    FROM energy_consumption
+    GROUP BY region, season, hour_of_day
+),
+ranked_hours AS (
+    SELECT
+        region,
+        season,
+        hour_of_day,
+        avg_consumption_mw,
+        max_consumption_mw,
+        ROW_NUMBER() OVER (
+            PARTITION BY region, season 
+            ORDER BY avg_consumption_mw DESC
+        ) as demand_rank
+    FROM regional_hourly_avg
+)
+SELECT
+    region,
+    season,
+    hour_of_day,
+    ROUND(avg_consumption_mw, 2) AS avg_consumption_mw,
+    ROUND(max_consumption_mw, 2) AS max_consumption_mw,
+    demand_rank
+FROM ranked_hours
+WHERE demand_rank <= 3
+ORDER BY region, 
+         CASE season 
+             WHEN 'Winter' THEN 1 
+             WHEN 'Spring' THEN 2 
+             WHEN 'Summer' THEN 3 
+             ELSE 4 
+         END, 
+         demand_rank
+
+Results:
++--------+--------+-------------+--------------------+--------------------+-------------+
+| region | season | hour_of_day | avg_consumption_mw | max_consumption_mw | demand_rank |
++--------+--------+-------------+--------------------+--------------------+-------------+
+| US-CA  | Winter | 18          | 25950.92           | 27578.77           | 1           |
+| US-CA  | Winter | 19          | 25782.72           | 27427.13           | 2           |
+| US-CA  | Winter | 17          | 25589.88           | 27088.29           | 3           |
+| US-CA  | Spring | 18          | 26164.30           | 29507.05           | 1           |
+| US-CA  | Spring | 19          | 25979.10           | 31442.20           | 2           |
+| US-CA  | Spring | 17          | 25829.34           | 30008.91           | 3           |
+| US-CA  | Summer | 18          | 33619.67           | 52113.57           | 1           |
+| US-CA  | Summer | 17          | 33369.47           | 55805.27           | 2           |
+| US-CA  | Summer | 19          | 32730.20           | 52531.44           | 3           |
+| US-CA  | Fall   | 18          | 28559.84           | 38113.29           | 1           |
+| US-CA  | Fall   | 17          | 27991.51           | 36849.52           | 2           |
+| US-CA  | Fall   | 19          | 27850.89           | 34722.63           | 3           |
+| US-NE  | Winter | 19          | 17194.85           | 21864.32           | 1           |
+| US-NE  | Winter | 18          | 17094.90           | 21186.17           | 2           |
+| US-NE  | Winter | 20          | 17033.07           | 21310.12           | 3           |
+| US-NE  | Spring | 18          | 16547.44           | 18334.19           | 1           |
+| US-NE  | Spring | 19          | 16384.25           | 17928.26           | 2           |
+| US-NE  | Spring | 17          | 16375.66           | 25640.03           | 3           |
+| US-NE  | Summer | 18          | 21692.93           | 34186.77           | 1           |
+| US-NE  | Summer | 17          | 21676.85           | 35104.71           | 2           |
+| US-NE  | Summer | 19          | 21159.57           | 32052.11           | 3           |
+| US-NE  | Fall   | 18          | 16942.80           | 20598.76           | 1           |
+| US-NE  | Fall   | 17          | 16829.75           | 21298.34           | 2           |
+| US-NE  | Fall   | 19          | 16797.07           | 19596.77           | 3           |
+| US-TX  | Winter | 18          | 44976.22           | 47778.29           | 1           |
+| US-TX  | Winter | 19          | 44435.51           | 47531.49           | 2           |
+| US-TX  | Winter | 17          | 44161.13           | 47238.86           | 3           |
+| US-TX  | Spring | 17          | 56120.22           | 73670.45           | 1           |
+| US-TX  | Spring | 18          | 55984.83           | 76286.72           | 2           |
+| US-TX  | Spring | 19          | 54068.71           | 71548.58           | 3           |
+| US-TX  | Summer | 18          | 87730.64           | 118200.84          | 1           |
+| US-TX  | Summer | 17          | 87033.91           | 102772.68          | 2           |
+| US-TX  | Summer | 16          | 85306.69           | 105236.69          | 3           |
+| US-TX  | Fall   | 17          | 62371.88           | 87473.54           | 1           |
+| US-TX  | Fall   | 18          | 62095.98           | 118026.32          | 2           |
+| US-TX  | Fall   | 19          | 60273.61           | 91685.33           | 3           |
++--------+--------+-------------+--------------------+--------------------+-------------+
+
+--- Query 2: 2. Correlate Temperature Spikes with Grid Strain ---
+SQL Source:
+WITH regional_percentiles AS (
+    SELECT
+        region,
+        percentile_cont(0.90) WITHIN GROUP (ORDER BY consumption_mw) AS p90_consumption
+    FROM energy_consumption
+    GROUP BY region
+),
+joined_data AS (
+    SELECT
+        c.timestamp,
+        c.region,
+        c.consumption_mw,
+        w.temperature_c,
+        rp.p90_consumption
+    FROM energy_consumption c
+    JOIN weather_data w ON c.timestamp = w.timestamp AND c.region = w.region
+    JOIN regional_percentiles rp ON c.region = rp.region
+)
+SELECT
+    region,
+    -- Pearson correlation coefficient between temperature and load
+    ROUND(corr(consumption_mw::float, temperature_c::float)::numeric, 4) AS temp_load_correlation,
+    
+    -- Count of extreme hot/cold hours
+    COUNT(CASE WHEN temperature_c > 30 THEN 1 END) AS hours_above_30c,
+    COUNT(CASE WHEN temperature_c < 5 THEN 1 END) AS hours_below_5c,
+    
+    -- Grid strain: temperature is extreme and demand exceeds the region's 90th percentile
+    COUNT(CASE WHEN (temperature_c > 30 OR temperature_c < 5) AND consumption_mw >= p90_consumption THEN 1 END) AS grid_strain_hours,
+    
+    -- Max values
+    ROUND(MAX(temperature_c), 2) AS max_temp_c,
+    ROUND(MAX(consumption_mw), 2) AS max_consumption_mw
+FROM joined_data
+GROUP BY region, p90_consumption
+ORDER BY region
+
+Results:
++--------+-----------------------+-----------------+----------------+-------------------+------------+--------------------+
+| region | temp_load_correlation | hours_above_30c | hours_below_5c | grid_strain_hours | max_temp_c | max_consumption_mw |
++--------+-----------------------+-----------------+----------------+-------------------+------------+--------------------+
+| US-CA  | 0.6777                | 410             | 101            | 401               | 42.61      | 55805.27           |
+| US-NE  | 0.1791                | 327             | 2697           | 517               | 42.27      | 35104.71           |
+| US-TX  | 0.7779                | 2171            | 479            | 876               | 50.51      | 125309.62          |
++--------+-----------------------+-----------------+----------------+-------------------+------------+--------------------+
+
+--- Query 3: 3. Calculate 7-Day and 30-Day Moving Averages of Energy Demand ---
+SQL Source:
+WITH rolling_averages AS (
+    SELECT
+        timestamp,
+        region,
+        consumption_mw,
+        AVG(consumption_mw) OVER (
+            PARTITION BY region
+            ORDER BY timestamp
+            ROWS BETWEEN 167 PRECEDING AND CURRENT ROW
+        ) AS moving_avg_7d,
+        AVG(consumption_mw) OVER (
+            PARTITION BY region
+            ORDER BY timestamp
+            ROWS BETWEEN 719 PRECEDING AND CURRENT ROW
+        ) AS moving_avg_30d
+    FROM energy_consumption
+)
+SELECT
+    timestamp,
+    region,
+    ROUND(consumption_mw, 2) AS consumption_mw,
+    ROUND(moving_avg_7d, 2) AS moving_avg_7d,
+    ROUND(moving_avg_30d, 2) AS moving_avg_30d
+FROM rolling_averages
+WHERE EXTRACT(HOUR FROM timestamp) = 12 
+  AND EXTRACT(DAY FROM timestamp) IN (1, 15) -- Sample 1st and 15th of each month for report readability
+ORDER BY region, timestamp
+LIMIT 60
+
+Results:
++---------------------------+--------+----------------+---------------+----------------+
+| timestamp                 | region | consumption_mw | moving_avg_7d | moving_avg_30d |
++---------------------------+--------+----------------+---------------+----------------+
+| 2025-01-01 12:00:00+00:00 | US-CA  | 22391.12       | 19674.84      | 19674.84       |
+| 2025-01-15 12:00:00+00:00 | US-CA  | 21815.50       | 21192.28      | 21107.70       |
+| 2025-02-01 12:00:00+00:00 | US-CA  | 19633.46       | 21179.16      | 21129.25       |
+| 2025-02-15 12:00:00+00:00 | US-CA  | 19355.15       | 21028.66      | 21070.90       |
+| 2025-03-01 12:00:00+00:00 | US-CA  | 19668.49       | 21089.69      | 21044.89       |
+| 2025-03-15 12:00:00+00:00 | US-CA  | 18886.84       | 20911.82      | 20991.14       |
+| 2025-04-01 12:00:00+00:00 | US-CA  | 22253.35       | 20914.56      | 20925.87       |
+| 2025-04-15 12:00:00+00:00 | US-CA  | 22147.39       | 20918.15      | 20925.79       |
+| 2025-05-01 12:00:00+00:00 | US-CA  | 22356.16       | 20907.20      | 20954.14       |
+| 2025-05-15 12:00:00+00:00 | US-CA  | 21972.07       | 21082.21      | 21039.10       |
+| 2025-06-01 12:00:00+00:00 | US-CA  | 19691.17       | 21006.45      | 20995.05       |
+| 2025-06-15 12:00:00+00:00 | US-CA  | 19174.38       | 21943.81      | 21384.05       |
+| 2025-07-01 12:00:00+00:00 | US-CA  | 22286.76       | 21953.49      | 21932.15       |
+| 2025-07-15 12:00:00+00:00 | US-CA  | 23148.57       | 23952.62      | 22891.89       |
+| 2025-08-01 12:00:00+00:00 | US-CA  | 27647.72       | 24121.82      | 24133.59       |
+| 2025-08-15 12:00:00+00:00 | US-CA  | 24296.61       | 24516.59      | 24564.93       |
+| 2025-09-01 12:00:00+00:00 | US-CA  | 23652.00       | 24645.42      | 24675.25       |
+| 2025-09-15 12:00:00+00:00 | US-CA  | 21976.41       | 22849.90      | 23811.08       |
+| 2025-10-01 12:00:00+00:00 | US-CA  | 21743.02       | 22739.72      | 22921.03       |
+| 2025-10-15 12:00:00+00:00 | US-CA  | 21913.95       | 21211.86      | 22093.48       |
+| 2025-11-01 12:00:00+00:00 | US-CA  | 18921.14       | 21349.69      | 21248.08       |
+| 2025-11-15 12:00:00+00:00 | US-CA  | 19749.27       | 20917.76      | 21120.35       |
+| 2025-12-01 12:00:00+00:00 | US-CA  | 21406.20       | 20903.43      | 20848.25       |
+| 2025-12-15 12:00:00+00:00 | US-CA  | 22084.22       | 21031.38      | 20919.96       |
+| 2025-01-01 12:00:00+00:00 | US-NE  | 15671.66       | 16324.30      | 16324.30       |
+| 2025-01-15 12:00:00+00:00 | US-NE  | 16440.66       | 16050.83      | 16074.96       |
+| 2025-02-01 12:00:00+00:00 | US-NE  | 15067.36       | 16151.92      | 16115.14       |
+| 2025-02-15 12:00:00+00:00 | US-NE  | 14570.19       | 15812.99      | 16019.49       |
+| 2025-03-01 12:00:00+00:00 | US-NE  | 12866.01       | 15693.89      | 15846.84       |
+| 2025-03-15 12:00:00+00:00 | US-NE  | 12605.27       | 14503.48      | 15219.44       |
+| 2025-04-01 12:00:00+00:00 | US-NE  | 13913.44       | 14393.19      | 14487.41       |
+| 2025-04-15 12:00:00+00:00 | US-NE  | 14263.74       | 13635.76      | 14073.49       |
+| 2025-05-01 12:00:00+00:00 | US-NE  | 13785.36       | 13576.19      | 13632.10       |
+| 2025-05-15 12:00:00+00:00 | US-NE  | 14075.80       | 13320.81      | 13499.08       |
+| 2025-06-01 12:00:00+00:00 | US-NE  | 12517.30       | 13299.84      | 13267.96       |
+| 2025-06-15 12:00:00+00:00 | US-NE  | 12589.24       | 14179.79      | 13640.33       |
+| 2025-07-01 12:00:00+00:00 | US-NE  | 16570.96       | 14142.29      | 14125.81       |
+| 2025-07-15 12:00:00+00:00 | US-NE  | 15130.58       | 15764.43      | 14891.19       |
+| 2025-08-01 12:00:00+00:00 | US-NE  | 15164.47       | 15365.52      | 15628.88       |
+| 2025-08-15 12:00:00+00:00 | US-NE  | 15022.84       | 15053.59      | 15374.05       |
+| 2025-09-01 12:00:00+00:00 | US-NE  | 14196.86       | 15227.39      | 15107.47       |
+| 2025-09-15 12:00:00+00:00 | US-NE  | 13933.77       | 13666.27      | 14377.48       |
+| 2025-10-01 12:00:00+00:00 | US-NE  | 14308.57       | 13651.44      | 13692.09       |
+| 2025-10-15 12:00:00+00:00 | US-NE  | 14349.88       | 13372.35      | 13574.19       |
+| 2025-11-01 12:00:00+00:00 | US-NE  | 12394.34       | 13436.82      | 13397.75       |
+| 2025-11-15 12:00:00+00:00 | US-NE  | 12233.98       | 13993.74      | 13687.53       |
+| 2025-12-01 12:00:00+00:00 | US-NE  | 15629.00       | 14129.70      | 13978.91       |
+| 2025-12-15 12:00:00+00:00 | US-NE  | 15928.41       | 15152.78      | 14520.28       |
+| 2025-01-01 12:00:00+00:00 | US-TX  | 38772.40       | 36686.91      | 36686.91       |
+| 2025-01-15 12:00:00+00:00 | US-TX  | 38610.05       | 37282.86      | 37369.84       |
+| 2025-02-01 12:00:00+00:00 | US-TX  | 35330.76       | 37410.86      | 37389.77       |
+| 2025-02-15 12:00:00+00:00 | US-TX  | 33873.16       | 36696.65      | 37081.08       |
+| 2025-03-01 12:00:00+00:00 | US-TX  | 34144.87       | 36765.56      | 36870.45       |
+| 2025-03-15 12:00:00+00:00 | US-TX  | 34465.36       | 36394.16      | 36630.83       |
+| 2025-04-01 12:00:00+00:00 | US-TX  | 37508.76       | 36341.04      | 36373.12       |
+| 2025-04-15 12:00:00+00:00 | US-TX  | 38562.13       | 39178.78      | 37707.26       |
+| 2025-05-01 12:00:00+00:00 | US-TX  | 38065.56       | 39109.56      | 39268.39       |
+| 2025-05-15 12:00:00+00:00 | US-TX  | 42351.46       | 43176.11      | 41234.20       |
+| 2025-06-01 12:00:00+00:00 | US-TX  | 45113.75       | 43711.36      | 43521.47       |
+| 2025-06-15 12:00:00+00:00 | US-TX  | 50882.88       | 50433.43      | 46797.56       |
++---------------------------+--------+----------------+---------------+----------------+
+
+--- Query 4: 4. Compute Renewable vs Non-Renewable Mix Trends Over Time ---
+SQL Source:
+SELECT
+    region,
+    date_trunc('month', timestamp) AS month_start,
+    ROUND(AVG(renewable_pct), 2) AS avg_renewable_pct,
+    ROUND(AVG(non_renewable_pct), 2) AS avg_non_renewable_pct,
+    -- Month-over-Month change in renewable percentage
+    ROUND(
+        AVG(renewable_pct) - LAG(AVG(renewable_pct)) OVER (
+            PARTITION BY region 
+            ORDER BY date_trunc('month', timestamp)
+        ), 2
+    ) AS renewable_pct_mom_change
+FROM energy_source_mix
+GROUP BY region, date_trunc('month', timestamp)
+ORDER BY region, month_start
+
+Results:
++--------+---------------------------+-------------------+-----------------------+--------------------------+
+| region | month_start               | avg_renewable_pct | avg_non_renewable_pct | renewable_pct_mom_change |
++--------+---------------------------+-------------------+-----------------------+--------------------------+
+| US-CA  | 2025-01-01 00:00:00+00:00 | 34.27             | 65.73                 | NULL                     |
+| US-CA  | 2025-02-01 00:00:00+00:00 | 34.24             | 65.76                 | -0.03                    |
+| US-CA  | 2025-03-01 00:00:00+00:00 | 34.34             | 65.66                 | 0.10                     |
+| US-CA  | 2025-04-01 00:00:00+00:00 | 34.43             | 65.57                 | 0.09                     |
+| US-CA  | 2025-05-01 00:00:00+00:00 | 34.34             | 65.66                 | -0.09                    |
+| US-CA  | 2025-06-01 00:00:00+00:00 | 34.42             | 65.58                 | 0.08                     |
+| US-CA  | 2025-07-01 00:00:00+00:00 | 34.19             | 65.81                 | -0.22                    |
+| US-CA  | 2025-08-01 00:00:00+00:00 | 34.18             | 65.82                 | -0.01                    |
+| US-CA  | 2025-09-01 00:00:00+00:00 | 34.39             | 65.61                 | 0.21                     |
+| US-CA  | 2025-10-01 00:00:00+00:00 | 34.37             | 65.63                 | -0.02                    |
+| US-CA  | 2025-11-01 00:00:00+00:00 | 33.96             | 66.04                 | -0.42                    |
+| US-CA  | 2025-12-01 00:00:00+00:00 | 34.26             | 65.74                 | 0.31                     |
+| US-NE  | 2025-01-01 00:00:00+00:00 | 12.51             | 87.49                 | NULL                     |
+| US-NE  | 2025-02-01 00:00:00+00:00 | 12.52             | 87.48                 | 0.02                     |
+| US-NE  | 2025-03-01 00:00:00+00:00 | 12.55             | 87.45                 | 0.03                     |
+| US-NE  | 2025-04-01 00:00:00+00:00 | 12.57             | 87.43                 | 0.02                     |
+| US-NE  | 2025-05-01 00:00:00+00:00 | 12.54             | 87.46                 | -0.03                    |
+| US-NE  | 2025-06-01 00:00:00+00:00 | 12.56             | 87.44                 | 0.02                     |
+| US-NE  | 2025-07-01 00:00:00+00:00 | 12.56             | 87.44                 | 0.00                     |
+| US-NE  | 2025-08-01 00:00:00+00:00 | 12.59             | 87.41                 | 0.02                     |
+| US-NE  | 2025-09-01 00:00:00+00:00 | 12.62             | 87.38                 | 0.04                     |
+| US-NE  | 2025-10-01 00:00:00+00:00 | 12.44             | 87.56                 | -0.19                    |
+| US-NE  | 2025-11-01 00:00:00+00:00 | 12.62             | 87.38                 | 0.18                     |
+| US-NE  | 2025-12-01 00:00:00+00:00 | 12.47             | 87.53                 | -0.15                    |
+| US-TX  | 2025-01-01 00:00:00+00:00 | 17.69             | 82.31                 | NULL                     |
+| US-TX  | 2025-02-01 00:00:00+00:00 | 17.54             | 82.46                 | -0.15                    |
+| US-TX  | 2025-03-01 00:00:00+00:00 | 18.05             | 81.95                 | 0.51                     |
+| US-TX  | 2025-04-01 00:00:00+00:00 | 17.83             | 82.17                 | -0.22                    |
+| US-TX  | 2025-05-01 00:00:00+00:00 | 17.91             | 82.09                 | 0.08                     |
+| US-TX  | 2025-06-01 00:00:00+00:00 | 17.90             | 82.10                 | -0.01                    |
+| US-TX  | 2025-07-01 00:00:00+00:00 | 17.73             | 82.27                 | -0.16                    |
+| US-TX  | 2025-08-01 00:00:00+00:00 | 17.98             | 82.02                 | 0.25                     |
+| US-TX  | 2025-09-01 00:00:00+00:00 | 17.88             | 82.12                 | -0.11                    |
+| US-TX  | 2025-10-01 00:00:00+00:00 | 17.66             | 82.34                 | -0.22                    |
+| US-TX  | 2025-11-01 00:00:00+00:00 | 17.76             | 82.24                 | 0.10                     |
+| US-TX  | 2025-12-01 00:00:00+00:00 | 17.95             | 82.05                 | 0.19                     |
++--------+---------------------------+-------------------+-----------------------+--------------------------+
+
+--- Query 5: 5. Detect Anomalous Consumption Spikes (Statistical Outliers) ---
+SQL Source:
+WITH rolling_stats AS (
+    SELECT
+        timestamp,
+        region,
+        consumption_mw,
+        AVG(consumption_mw) OVER (
+            PARTITION BY region
+            ORDER BY timestamp
+            ROWS BETWEEN 72 PRECEDING AND 72 FOLLOWING -- Centered 6-day window (145 hours)
+        ) as rolling_mean,
+        STDDEV(consumption_mw) OVER (
+            PARTITION BY region
+            ORDER BY timestamp
+            ROWS BETWEEN 72 PRECEDING AND 72 FOLLOWING
+        ) as rolling_stddev
+    FROM energy_consumption
+),
+anomalies AS (
+    SELECT
+        timestamp,
+        region,
+        consumption_mw,
+        ROUND(rolling_mean, 2) AS rolling_mean,
+        ROUND(rolling_stddev, 2) AS rolling_stddev,
+        ROUND((consumption_mw - rolling_mean) / NULLIF(rolling_stddev, 0), 2) AS z_score
+    FROM rolling_stats
+)
+SELECT
+    timestamp,
+    region,
+    ROUND(consumption_mw, 2) AS consumption_mw,
+    rolling_mean,
+    rolling_stddev,
+    z_score
+FROM anomalies
+WHERE z_score > 3.0
+ORDER BY z_score DESC, region, timestamp
+
+Results:
++---------------------------+--------+----------------+--------------+----------------+---------+
+| timestamp                 | region | consumption_mw | rolling_mean | rolling_stddev | z_score |
++---------------------------+--------+----------------+--------------+----------------+---------+
+| 2025-03-28 17:00:00+00:00 | US-NE  | 25640.03       | 14474.45     | 1762.71        | 6.33    |
+| 2025-08-29 18:00:00+00:00 | US-NE  | 34186.77       | 15044.33     | 4442.11        | 4.31    |
+| 2025-07-11 19:00:00+00:00 | US-CA  | 51654.93       | 23939.72     | 6828.01        | 4.06    |
+| 2025-01-28 07:00:00+00:00 | US-NE  | 22334.92       | 16169.66     | 1572.61        | 3.92    |
+| 2025-08-07 17:00:00+00:00 | US-CA  | 55805.27       | 24898.43     | 8064.73        | 3.83    |
+| 2025-07-17 16:00:00+00:00 | US-CA  | 51223.41       | 24250.59     | 7250.91        | 3.72    |
+| 2025-08-11 18:00:00+00:00 | US-CA  | 52113.57       | 24503.46     | 7462.09        | 3.70    |
+| 2025-07-07 17:00:00+00:00 | US-NE  | 35104.71       | 15790.82     | 5257.47        | 3.67    |
+| 2025-08-07 17:00:00+00:00 | US-NE  | 32325.78       | 15152.57     | 4690.09        | 3.66    |
+| 2025-08-05 17:00:00+00:00 | US-CA  | 54373.99       | 25304.03     | 8042.68        | 3.61    |
+| 2025-02-20 18:00:00+00:00 | US-NE  | 21186.17       | 15872.36     | 1498.78        | 3.55    |
+| 2025-07-03 18:00:00+00:00 | US-NE  | 32692.30       | 15657.42     | 4814.30        | 3.54    |
+| 2025-08-01 17:00:00+00:00 | US-NE  | 32425.92       | 15536.12     | 4770.45        | 3.54    |
+| 2025-07-29 19:00:00+00:00 | US-CA  | 48834.10       | 24596.71     | 6996.40        | 3.46    |
+| 2025-02-17 08:00:00+00:00 | US-NE  | 21213.33       | 15889.17     | 1553.23        | 3.43    |
+| 2025-07-20 19:00:00+00:00 | US-NE  | 31489.15       | 15529.05     | 4719.07        | 3.38    |
+| 2025-01-31 19:00:00+00:00 | US-NE  | 21864.32       | 15986.01     | 1750.01        | 3.36    |
+| 2025-01-24 19:00:00+00:00 | US-NE  | 21162.61       | 16135.26     | 1502.09        | 3.35    |
+| 2025-08-03 17:00:00+00:00 | US-NE  | 31118.86       | 15306.00     | 4732.34        | 3.34    |
+| 2025-07-16 18:00:00+00:00 | US-CA  | 48433.40       | 24592.63     | 7154.38        | 3.33    |
+| 2025-08-02 19:00:00+00:00 | US-CA  | 52531.44       | 25200.52     | 8198.02        | 3.33    |
+| 2025-12-03 13:00:00+00:00 | US-CA  | 32563.49       | 21414.03     | 3377.79        | 3.30    |
+| 2025-08-23 15:00:00+00:00 | US-NE  | 29736.82       | 15099.29     | 4470.20        | 3.27    |
+| 2025-08-07 19:00:00+00:00 | US-NE  | 30338.91       | 15132.90     | 4667.99        | 3.26    |
+| 2025-02-11 07:00:00+00:00 | US-NE  | 20302.95       | 15752.56     | 1408.48        | 3.23    |
+| 2025-09-02 18:00:00+00:00 | US-TX  | 118026.32      | 53512.88     | 20045.66       | 3.22    |
+| 2025-08-28 15:00:00+00:00 | US-NE  | 30404.17       | 15306.44     | 4702.13        | 3.21    |
+| 2025-08-13 20:00:00+00:00 | US-NE  | 28400.20       | 15307.80     | 4214.58        | 3.11    |
+| 2025-01-15 13:00:00+00:00 | US-NE  | 20486.72       | 16217.71     | 1378.76        | 3.10    |
+| 2025-07-02 19:00:00+00:00 | US-NE  | 29721.89       | 15604.60     | 4552.38        | 3.10    |
+| 2025-07-15 19:00:00+00:00 | US-NE  | 29111.47       | 15639.47     | 4473.14        | 3.01    |
++---------------------------+--------+----------------+--------------+----------------+---------+
+
